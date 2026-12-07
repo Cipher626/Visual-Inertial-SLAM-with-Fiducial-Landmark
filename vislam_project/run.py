@@ -9,7 +9,12 @@
     python run.py process data/loop1 --mode slam
     python run.py process data/loop1 --mode anchor --map room/markers_surveyed.json
     python run.py process data/repeat1 --mode reloc --map runs/loop1/slam/map.json
-    python run.py compare
+    python run.py compare --csv results.csv              (one row per run + mean/std/failure rate per experiment)
+    python run.py batch templates/batch_plan.csv          (process many recordings in one go)
+    python run.py ablation data/loop1 --counts 9,6,4,2    (marker-density ablation on one recording)
+    python run.py export runs/loop1/slam                  (PNG figures + CSV tables for the report)
+    python run.py delete-run runs/loop1/slam              (asks for confirmation; recordings in data/ are kept)
+    python run.py delete-dataset loop1                    (asks for the name again; lists its runs and asks about them)
     python run.py share   data/loop1 --seconds 20      (small zip to send for debugging)
     python run.py simulate --out data/sim_loop
 """
@@ -101,7 +106,7 @@ def cmd_process(a):
         cfg["markers"]["marker_size_m"] = a.marker_size_mm / 1000
     if a.stride:
         cfg["processing"]["stride"] = a.stride
-    out, met = pipeline.run(a.dataset, cfg, mode=a.mode, map_file=a.map, tag=a.tag)
+    out, met = pipeline.run(a.dataset, cfg, mode=a.mode, map_file=a.map, tag=a.tag, experiment=a.experiment)
     print_summary(met)
 
 
@@ -141,29 +146,143 @@ def print_summary(met):
         s = met["sync_check"]
         print(f"sync check on the final trajectory: td {1e3 * s['td_s']:.1f} ms (used {1e3 * s['td_used_s']:.1f} ms), "
               f"R_CI differs by {s['R_CI_diff_deg']:.2f} deg")
+    mg = met.get("marker_gaps")
+    if mg and mg.get("n_gaps"):
+        lg = max(mg["gaps"], key=lambda x: x["duration_s"])
+        print(f"marker-free stretches >= {mg['min_gap_s']:.0f} s: {mg['n_gaps']} (total {mg['total_s']:.1f} s); longest "
+              f"{lg['duration_s']:.1f} s at {lg['t_start_s']:.1f}-{lg['t_end_s']:.1f} s, front-end drift over it "
+              f"{lg['frontend_drift_m']:.3f} m")
+    if met.get("detection_vs_survey"):
+        print(f"detection rate against the tape survey {met['detection_vs_survey']['rate']:.2f}")
+    rl = met.get("relocalization")
+    if rl:
+        print(f"relocalisation: first fix {rl['first_fix_s']:.2f} s"
+              + (f", {rl['fix_latency_s']:.2f} s after a mapped marker was first in view" if rl.get("fix_latency_s") is not None else ""))
+        mvp = (met["optimized"].get("map_vs_prior") or {}).get("position", {}).get("rmse")
+        bvp = (met["baseline"].get("map_vs_prior") or {}).get("position", {}).get("rmse")
+        if mvp is not None:
+            print(f"markers vs loaded map: {bvp:.3f} m (first sightings) -> {mvp:.3f} m (optimised)")
+    if (met.get("failure") or {}).get("failed"):
+        print("FAILED under the failure rule:", "; ".join(met["failure"]["reasons"]))
     for w in met.get("warnings", []):
         print("WARNING:", w)
 
 
 def cmd_compare(a):
-    import pandas as pd
-    rows = []
-    for p in sorted((ROOT / "runs").rglob("metrics.json")):
-        m = json.loads(p.read_text())
-        r = {"dataset": m["dataset"], "run": str(p.parent.relative_to(ROOT / "runs")), "mode": m["mode"]}
-        for v in ("baseline", "optimized"):
-            d = m[v]
-            r[f"{v}_drift_m"] = d["closed_loop"]["endpoint_drift_m"]
-            r[f"{v}_loopres_m"] = d["loop_closure_residual"]["summary"].get("mean")
-            r[f"{v}_map_rmse_m"] = d.get("marker_map", {}).get("position", {}).get("rmse")
-            r[f"{v}_ate_m"] = d.get("ate", {}).get("rmse")
-        r["vo_frac"] = m["frontend"]["frac_vo"]
-        r["det_rate"] = m["detection"]["rate"]
-        rows.append(r)
-    df = pd.DataFrame(rows)
-    print(df.to_string(index=False, float_format=lambda v: f"{v:.3f}") if len(df) else "no runs yet")
-    if a.csv and len(df):
+    from vislam.experiments import collect_runs, summarize
+    cfg = load_config(a.config)
+    rule = cfg.get("evaluation", {}).get("failure_rule", {})
+    df = collect_runs(ROOT / "runs", rule)
+    if df.empty:
+        print("no runs yet")
+        return
+    if not a.all:      # ablation runs have their own summary (run.py ablation)
+        df = df[~df["run"].str.contains("ablation_")]
+    show = ["run", "experiment", "mode", "baseline_drift_m", "optimized_drift_m", "optimized_checkpoint_rmse_m",
+            "optimized_map_rmse_m", "optimized_loop_res_m", "longest_gap_s", "vo_frac", "det_rate", "failed"]
+    print(df[[c for c in show if c in df]].to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    summ = summarize(df)
+    cols = ["experiment", "mode", "n_runs", "failure_rate"] + [c for c in summ.columns if any(
+        c.startswith(p) for p in ("optimized_drift_m_", "optimized_checkpoint_rmse_m_", "baseline_checkpoint_rmse_m_"))
+        and (c.endswith("_mean") or c.endswith("_std"))]
+    print("\nper experiment type (failed runs excluded from mean/std):")
+    print(summ[[c for c in cols if c in summ]].to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    if a.csv:
         df.to_csv(a.csv, index=False)
+        sp = Path(a.csv).with_name(Path(a.csv).stem + "_summary.csv")
+        summ.to_csv(sp, index=False)
+        print(f"\nwrote {a.csv} and {sp}")
+
+
+def cmd_batch(a):
+    from vislam.experiments import run_batch
+    cfg = load_config(a.config)
+    if a.marker_size_mm:
+        cfg["markers"]["marker_size_m"] = a.marker_size_mm / 1000
+    res = run_batch(a.plan, cfg, ROOT, pipeline.run, skip_done=a.skip_done)
+    print(res.to_string(index=False))
+    print("\nnext: python run.py compare --csv results.csv")
+
+
+def cmd_ablation(a):
+    from vislam.experiments import run_ablation, plot_ablation
+    cfg = load_config(a.config)
+    if a.marker_size_mm:
+        cfg["markers"]["marker_size_m"] = a.marker_size_mm / 1000
+    counts = [int(c) for c in a.counts.split(",")]
+    df, out = run_ablation(a.dataset, cfg, ROOT, pipeline.run, counts, n_draws=a.draws, mode=a.mode,
+                           map_file=a.map, seed=a.seed)
+    print(df.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    try:
+        png = plot_ablation(df, out.with_suffix(".png"))
+        print(f"wrote {out} and {png}")
+    except ImportError:
+        print(f"wrote {out} (install matplotlib for the plot)")
+
+
+def cmd_delete_run(a):
+    from vislam.experiments import delete_run
+    runs = ROOT / "runs"
+    rd = Path(a.run)
+    if not rd.exists():
+        rd = runs / a.run
+    if not rd.exists():
+        print(f"no run folder at {a.run}")
+        return
+    print(f"This deletes {rd.resolve()} and everything in it (the recording in data/ is kept).")
+    if not a.yes and input("Type 'delete' to confirm: ").strip().lower() != "delete":
+        print("not deleted")
+        return
+    print("deleted", delete_run(rd, runs))
+
+
+def cmd_delete_dataset(a):
+    from vislam.dataset import resolve_dataset_dir, dataset_runs, delete_dataset
+    data, runs = ROOT / "data", ROOT / "runs"
+    try:
+        d = resolve_dataset_dir(a.dataset, data)
+    except ValueError as e:
+        print(e)
+        return
+    rds = dataset_runs(d.name, runs)
+    n_files = sum(1 for p in d.rglob("*") if p.is_file())
+    print(f"This deletes the recording {d} ({n_files} files). This cannot be undone.")
+    if rds:
+        print(f"It has {len(rds)} processed run(s):")
+        for rd in rds:
+            print("   ", rd.relative_to(ROOT))
+    with_runs = False
+    if rds and a.with_runs:
+        with_runs = True
+    elif rds and not a.keep_runs:
+        if a.yes:
+            print("--yes given without --with-runs: the runs are kept")
+        else:
+            with_runs = input("Delete these runs too? [y/N]: ").strip().lower() in ("y", "yes")
+    if rds:
+        print("The runs will be deleted too." if with_runs else
+              "The runs are kept (still shown in Results and compare, but they cannot be re-processed).")
+    if not a.yes and input(f"Type the dataset name '{d.name}' to confirm: ").strip() != d.name:
+        print("not deleted")
+        return
+    d, removed = delete_dataset(d.name, data, runs, with_runs=with_runs)
+    for rd in removed:
+        print("deleted", rd)
+    print("deleted", d)
+
+
+def cmd_export(a):
+    from vislam.experiments import export_run
+    rd = Path(a.run)
+    if not (rd / "metrics.json").exists():
+        rd = ROOT / "runs" / a.run
+    met = json.loads((rd / "metrics.json").read_text())
+    surveyed = None
+    sp = pipeline.find_file("markers_surveyed.json", ROOT / "data" / met["dataset"])
+    if sp:
+        surveyed = pipeline.load_map(sp)[0]
+    for p in export_run(rd, a.out, surveyed):
+        print("wrote", p)
 
 
 def main():
@@ -215,9 +334,43 @@ def main():
     s.add_argument("--marker-size-mm", type=float)
     s.add_argument("--stride", type=int)
     s.add_argument("--tag", help="output sub-folder name (default: mode)")
+    s.add_argument("--experiment", help="experiment label for this run (default: the one set on import)")
 
     s = sub.add_parser("compare")
     s.add_argument("--csv")
+    s.add_argument("--config")
+    s.add_argument("--all", action="store_true", help="include ablation runs")
+
+    s = sub.add_parser("batch", help="process every recording listed in a plan CSV")
+    s.add_argument("plan")
+    s.add_argument("--config")
+    s.add_argument("--skip-done", action="store_true", help="skip rows whose run already has metrics.json")
+    s.add_argument("--marker-size-mm", type=float, help="printed black-square size (sets the metric scale)")
+
+    s = sub.add_parser("ablation", help="re-process one recording with fewer markers")
+    s.add_argument("dataset")
+    s.add_argument("--counts", default="9,6,4,2")
+    s.add_argument("--draws", type=int, default=3, help="random marker subsets per count")
+    s.add_argument("--mode", choices=["slam", "anchor"], help="default: anchor if a tape survey exists")
+    s.add_argument("--map")
+    s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--config")
+    s.add_argument("--marker-size-mm", type=float)
+
+    s = sub.add_parser("delete-run", help="delete one processed run folder under runs/ (asks first)")
+    s.add_argument("run", help="run folder, e.g. runs/loop1/slam")
+    s.add_argument("--yes", action="store_true", help="skip the confirmation question")
+
+    s = sub.add_parser("delete-dataset", help="delete one imported recording under data/ (asks first)")
+    s.add_argument("dataset", help="dataset folder name inside data/, e.g. loop1 (data/loop1 also works)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--with-runs", action="store_true", help="also delete its processed runs under runs/")
+    g.add_argument("--keep-runs", action="store_true", help="keep its processed runs without asking")
+    s.add_argument("--yes", action="store_true", help="skip the confirmation questions (runs kept unless --with-runs)")
+
+    s = sub.add_parser("export", help="PNG figures and CSV tables of one run for the report")
+    s.add_argument("run", help="run folder, e.g. runs/loop1/slam")
+    s.add_argument("--out")
 
     a = ap.parse_args()
     if a.cmd == "targets":
@@ -245,6 +398,16 @@ def main():
         cmd_process(a)
     elif a.cmd == "compare":
         cmd_compare(a)
+    elif a.cmd == "batch":
+        cmd_batch(a)
+    elif a.cmd == "ablation":
+        cmd_ablation(a)
+    elif a.cmd == "export":
+        cmd_export(a)
+    elif a.cmd == "delete-run":
+        cmd_delete_run(a)
+    elif a.cmd == "delete-dataset":
+        cmd_delete_dataset(a)
 
 
 if __name__ == "__main__":

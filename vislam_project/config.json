@@ -52,7 +52,9 @@
     "lost_vel_decay_s": 1.5,
     "reinit_speed_min": 0.2,
     "reinit_speed_max": 1.5,
-    "boot_max_rot_deg": 25.0
+    "boot_max_rot_deg": 25.0,
+    "clahe_clip": 2.0,
+    "feature_quality": 0.003
   },
   "backend": {
     "sigma_vo_rot_deg": 0.3,
@@ -71,7 +73,13 @@
     "sigma_log_scale_reinit": 0.7
   },
   "evaluation": {
-    "static_min_s": 1.0
+    "static_min_s": 1.0,
+    "min_marker_gap_s": 1.0,
+    "failure_rule": {
+      "max_checkpoint_rmse_m": 0.3,
+      "max_loop_drift_m": 0.3,
+      "min_vo_fraction": null
+    }
   },
   "sync": {
     "per_recording_td": true,

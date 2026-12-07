@@ -31,6 +31,7 @@ class FrontEndResult:
     observations: list          # (k, MarkerObs)
     stats: dict = field(default_factory=dict)
     frame_obs: list = field(default_factory=list)   # all detections per processed frame (reused by a 2nd pass)
+    cloud: list = field(default_factory=list)       # (frame k, (n,3) world points) from triangulation
 
 
 class FrontEnd:
@@ -44,6 +45,13 @@ class FrontEnd:
         self.known_map = known_map or {}       # id -> T_WM (anchor / relocalisation modes)
         self.accel_bias = np.zeros(3)
         self.gravity_ref = gravity_ref   # (IMU time, specific force) from the initial still period
+        # Contrast equalisation for feature tracking only (ArUco detection always sees the raw image).
+        # Helps dim rooms with plain walls, where Shi-Tomasi finds few corners and KLT loses most of them.
+        cl = float(cfg.get("clahe_clip", 0.0))
+        self.clahe = cv2.createCLAHE(clipLimit=cl, tileGridSize=(8, 8)) if cl > 0 else None
+
+    def _prep(self, gray):
+        return self.clahe.apply(gray) if self.clahe is not None else gray
 
     # ------------------------------------------------------------------ helpers
     def _undist(self, pts):
@@ -63,7 +71,8 @@ class FrontEnd:
         mask = np.full(gray.shape, 255, np.uint8)
         for p in existing:
             cv2.circle(mask, (int(p[0]), int(p[1])), self.c["min_feature_dist"], 0, -1)
-        pts = cv2.goodFeaturesToTrack(gray, n_need, 0.01, self.c["min_feature_dist"], mask=mask, blockSize=7)
+        pts = cv2.goodFeaturesToTrack(gray, n_need, float(self.c.get("feature_quality", 0.01)),
+                                      self.c["min_feature_dist"], mask=mask, blockSize=7)
         return np.zeros((0, 2), np.float32) if pts is None else pts.reshape(-1, 2).astype(np.float32)
 
     def _add_tracks(self, pts, kf_id, T_WC):
@@ -136,6 +145,8 @@ class FrontEnd:
                    (e2 < self.c["tri_reproj_px"]) & (ang > self.c["min_tri_angle_deg"])
             self.X[sel[good]] = X[good]
             added += int(good.sum())
+            if good.any():   # keep every triangulated point for the 3D map, tagged with the frame that made it
+                self.cloud.append((self.cur_k, X[good].copy()))
         return added
 
     def _make_keyframe(self, gray, T_WC, rec, triangulate=True):
@@ -214,10 +225,13 @@ class FrontEnd:
         boot = None
         t_detect = t_vo = 0.0
         allowed = set(self.known_map) if self.mode != "slam" else None
+        self.cloud = []
         for k, (idx, t, gray) in enumerate(frames):
+            self.cur_k = k
             rec = FrameRecord(k, idx, t)
             t0 = time.perf_counter()
             obs = cached_obs[k] if cached_obs is not None and k < len(cached_obs) else self.det.detect(gray)
+            gray = self._prep(gray)          # tracking image; detection above used the raw frame
             frame_obs.append(obs)
             t_detect += time.perf_counter() - t0
             t0 = time.perf_counter()
@@ -360,4 +374,4 @@ class FrontEnd:
                  "t_detect_ms_per_frame": 1e3 * t_detect / n, "t_vo_ms_per_frame": 1e3 * t_vo / n,
                  "n_reinit": n_reinit, "bootstrap": getattr(self, "boot_info", None),
                  "bootstrap_diagnostics": {**bd, "attempts": bd["attempts"][-30:], "n_attempts": len(bd["attempts"])}}
-        return FrontEndResult(records, observations, stats, frame_obs)
+        return FrontEndResult(records, observations, stats, frame_obs, self.cloud)

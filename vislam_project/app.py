@@ -140,6 +140,53 @@ def top_down_figure(run_dir, room_frame_T=None, show_baseline=True, surveyed=Non
     return fig
 
 
+@st.cache_data(show_spinner=False)
+def cached_points(path, stamp):
+    return pipeline.read_ply(path)
+
+
+def scene_3d_figure(run_dir, met, room_frame_T=None, show_baseline=True, show_points=True, surveyed=None):
+    """Trajectories, markers drawn as real-size squares with their normals, and the sparse 3D point cloud."""
+    from vislam.markers import marker_object_points
+    T = np.eye(4) if room_frame_T is None else room_frame_T
+    tf = lambda P: P @ T[:3, :3].T + T[:3, 3]
+    fig = go.Figure()
+    pp = run_dir / "points.ply"
+    if show_points and pp.exists():
+        P = tf(cached_points(str(pp), pp.stat().st_mtime))
+        if len(P):
+            fig.add_trace(go.Scatter3d(x=P[:, 0], y=P[:, 1], z=P[:, 2], mode="markers", name=f"map points ({len(P)})",
+                                       marker=dict(size=1.6, color=P[:, 2], colorscale="Viridis", opacity=0.55),
+                                       hoverinfo="skip"))
+    for name, dash in (("baseline", "dot"), ("optimized", "solid")):
+        if name == "baseline" and not show_baseline:
+            continue
+        df, _ = pipeline.load_traj(run_dir / f"trajectory_{name}.csv")
+        P = tf(df[["x", "y", "z"]].values)
+        fig.add_trace(go.Scatter3d(x=P[:, 0], y=P[:, 1], z=P[:, 2], mode="lines",
+                                   name="VO + gyro only (baseline)" if name == "baseline" else "with marker constraints",
+                                   line=dict(color=COLORS[name], width=4 if name == "optimized" else 2, dash=dash)))
+    mk, _ = pipeline.load_map(run_dir / "map.json")
+    corners = marker_object_points(met.get("marker_size_m", 0.15))
+    loop = np.c_[corners[[0, 1, 2, 3, 0]], np.ones(5)]
+    for i, (mid, T_WM) in enumerate(sorted(mk.items())):
+        Q = tf((T_WM @ loop.T)[:3].T)
+        c = tf(T_WM[:3, 3][None])[0]
+        n = T[:3, :3] @ T_WM[:3, 2]
+        fig.add_trace(go.Scatter3d(x=Q[:, 0], y=Q[:, 1], z=Q[:, 2], mode="lines", line=dict(color=COLORS["optimized"], width=6),
+                                   name="markers (estimated)", legendgroup="mk", showlegend=i == 0, hoverinfo="skip"))
+        fig.add_trace(go.Scatter3d(x=[c[0], c[0] + 0.3 * n[0]], y=[c[1], c[1] + 0.3 * n[1]], z=[c[2], c[2] + 0.3 * n[2]],
+                                   mode="lines+text", text=[str(mid), ""], textposition="top center",
+                                   line=dict(color=COLORS["optimized"], width=2), legendgroup="mk", showlegend=False))
+    if surveyed:
+        S = np.array([surveyed[i][:3, 3] for i in sorted(surveyed)])
+        fig.add_trace(go.Scatter3d(x=S[:, 0], y=S[:, 1], z=S[:, 2], mode="markers", name="markers (tape-measured)",
+                                   marker=dict(size=6, color=COLORS["surveyed"], symbol="circle-open")))
+    fig.update_layout(height=650, margin=dict(l=0, r=0, t=10, b=0), legend=dict(orientation="h"),
+                      scene=dict(aspectmode="data", xaxis_title="x [m]", yaxis_title="y [m]", zaxis_title="z [m] (up)"))
+    return fig
+
+
 # ------------------------------------------------------------------ sidebar
 cfg = load_cfg()
 with st.sidebar:
@@ -243,6 +290,39 @@ with tab_rec:
                 st.success(f"Imported to {d.relative_to(ROOT)}.")
             except Exception as e:
                 show_error(e)
+
+        if msg := st.session_state.pop("deleted_ds_msg", None):
+            st.success(msg)
+        with st.expander("Delete a dataset"):
+            from vislam.dataset import dataset_folders, dataset_runs, delete_dataset
+            del_ds = st.selectbox("Recording in data/ to delete", dataset_folders(DATA), index=None,
+                                  placeholder="Choose a dataset", key="del_ds_pick")
+            if del_ds:
+                del_runs = dataset_runs(del_ds, RUNS)
+                st.caption(f"Removes the whole folder data/{del_ds} (video, IMU, notes, any calibration stored in it). "
+                           "This cannot be undone.")
+                with_runs = False
+                if del_runs:
+                    st.warning(f"data/{del_ds} has {len(del_runs)} processed run(s):\n\n" +
+                               "\n".join(f"- runs/{rd.relative_to(RUNS.resolve()).as_posix()}" for rd in del_runs))
+                    with_runs = st.checkbox("Delete these runs too", False, key=f"del_ds_runs_{del_ds}",
+                                            help="Unticked: the runs are kept and still show in Results, but they "
+                                                 "cannot be re-processed without the recording.")
+                typed = st.text_input(f"Type {del_ds} to confirm", key=f"del_ds_typed_{del_ds}")
+                if st.button("Delete dataset", type="primary", disabled=typed.strip() != del_ds,
+                             key=f"del_ds_btn_{del_ds}"):
+                    try:
+                        d, removed = delete_dataset(del_ds, DATA, RUNS, with_runs=with_runs)
+                        if st.session_state.get("last_run") and any(Path(st.session_state["last_run"]).resolve() == r
+                                                                    for r in removed):
+                            st.session_state.pop("last_run")
+                        st.session_state["deleted_ds_msg"] = (f"Deleted data/{d.name}" + (
+                            f" and {len(removed)} run(s)" if removed else
+                            f"; its {len(del_runs)} run(s) were kept" if del_runs else ""))
+                        st.session_state.pop("del_ds_pick", None)
+                        st.rerun()
+                    except Exception as e:
+                        show_error(e)
 
 # ------------------------------------------------------------------ Sensors
 with tab_sens:
@@ -480,8 +560,30 @@ with tab_res:
             st.write(f"Optimisation: {b['round1']['n_marker_obs']} marker observations, {b['rejected_obs']} rejected, "
                      f"corner reprojection median {b['corner_reproj_px'].get('median', float('nan')):.2f} px")
             if met.get("relocalization"):
-                st.write(f"Relocalisation: first fix after {met['relocalization']['time_to_first_fix_s']:.2f} s on marker "
-                         f"{met['relocalization']['marker_id']}")
+                rl = met["relocalization"]
+                line = f"Relocalisation: first fix after {rl['time_to_first_fix_s']:.2f} s on marker {rl['marker_id']}"
+                if rl.get("fix_latency_s") is not None:
+                    line += (f" · a mapped marker was first in view at {rl['first_known_marker_s']:.2f} s, so the fix took "
+                             f"{rl['fix_latency_s']:.2f} s after that")
+                st.write(line)
+                mvp = g(met["optimized"], "map_vs_prior", "position", "rmse")
+                bvp = g(met["baseline"], "map_vs_prior", "position", "rmse")
+                if mvp is not None:
+                    st.write(f"Markers vs the loaded map: {bvp:.3f} m RMSE from first sightings (VO + gyro), "
+                             f"{mvp:.3f} m after optimisation")
+            if met.get("detection_vs_survey"):
+                d = met["detection_vs_survey"]
+                st.write(f"Detection rate against the tape survey {d['rate']:.2f} ({d['detected']}/{d['expected']})")
+            mg = met.get("marker_gaps")
+            if mg and mg.get("n_gaps"):
+                lg = max(mg["gaps"], key=lambda x: x["duration_s"])
+                st.write(f"Marker-free stretches (≥ {mg['min_gap_s']:.0f} s): {mg['n_gaps']}, total {mg['total_s']:.1f} s. "
+                         f"Longest {lg['duration_s']:.1f} s ({lg['t_start_s']:.1f}–{lg['t_end_s']:.1f} s, "
+                         f"{lg['distance_m']:.2f} m walked): the marker-free estimate drifted {lg['frontend_drift_m']:.3f} m "
+                         f"and was corrected when a marker came back")
+            fl = met.get("failure")
+            if fl and fl.get("failed"):
+                st.error("Counts as a failed run under the failure rule: " + "; ".join(fl["reasons"]))
             sy = met.get("sync", {})
             if sy:
                 st.write(f"Time offset used: {1e3 * sy['td_used_s']:.1f} ms from {sy['source']}"
@@ -496,6 +598,30 @@ with tab_res:
                 st.warning(w)
             st.download_button("Download map.json", (rd / "map.json").read_text(), "map.json")
             st.download_button("Download metrics.json", (rd / "metrics.json").read_text(), "metrics.json")
+            if (rd / "points.ply").exists():
+                st.download_button("Download points.ply (3D point cloud)", (rd / "points.ply").read_bytes(), "points.ply")
+            if st.button("Export figures and tables for the report"):
+                try:
+                    from vislam.experiments import export_run
+                    files = export_run(rd, None, pipeline.load_map(surveyed_p)[0] if (
+                        surveyed_p := pipeline.find_file("markers_surveyed.json", DATA / met["dataset"])) else None)
+                    st.success(f"Wrote {len(files)} files to {rd / 'report'}")
+                except Exception as e:
+                    show_error(e)
+            with st.expander("Delete this run"):
+                st.caption(f"Removes the processed results in runs/{run_name} only. The recording in data/ is kept, "
+                           "so the run can be processed again. This cannot be undone.")
+                sure = st.checkbox(f"Yes, delete runs/{run_name}", key=f"del_{run_name}")
+                if st.button("Delete run", type="primary", disabled=not sure, key=f"delbtn_{run_name}"):
+                    try:
+                        from vislam.experiments import delete_run
+                        delete_run(rd, RUNS)
+                        if st.session_state.get("last_run") and Path(st.session_state["last_run"]) == rd:
+                            st.session_state.pop("last_run")
+                        st.success(f"Deleted runs/{run_name}")
+                        st.rerun()
+                    except Exception as e:
+                        show_error(e)
         with left:
             surveyed_p = pipeline.find_file("markers_surveyed.json", DATA / met["dataset"])
             surveyed = pipeline.load_map(surveyed_p)[0] if surveyed_p else None
@@ -505,9 +631,17 @@ with tab_res:
                 if st.checkbox("Show in room frame (aligned on the tape-measured markers)", True):
                     T_room = np.eye(4)
                     T_room[:3, :3], T_room[:3, 3] = np.array(al["R"]), np.array(al["t"])
-            show_base = st.checkbox("Show baseline", True)
-            st.plotly_chart(top_down_figure(rd, T_room, show_base, surveyed if (T_room is not None or met.get("frame") == "room") else None),
-                            width="stretch")
+            c1, c2, c3 = st.columns(3)
+            view = c1.radio("View", ["Top-down", "3D"], horizontal=True)
+            show_base = c2.checkbox("Show baseline", True)
+            show_pts = c3.checkbox("Show map points", True, disabled=view != "3D")
+            sv_show = surveyed if (T_room is not None or met.get("frame") == "room") else None
+            if view == "3D":
+                st.plotly_chart(scene_3d_figure(rd, met, T_room, show_base, show_pts, sv_show), width="stretch")
+                st.caption("Drag to rotate, scroll to zoom. Map points are the features visual odometry triangulated, "
+                           "moved with the marker-constrained correction; they are sparse (corners and edges), not a surface.")
+            else:
+                st.plotly_chart(top_down_figure(rd, T_room, show_base, sv_show), width="stretch")
 
         st.subheader("Diagnostics over time")
         fe_df = pd.read_csv(rd / "frontend.csv")
@@ -546,15 +680,20 @@ with tab_res:
         st.dataframe(summ, hide_index=True, width="stretch")
 
         st.subheader("All runs")
-        allrows = []
-        for p in sorted(RUNS.rglob("metrics.json")):
-            m = json.loads(p.read_text())
-            allrows.append({"run": str(p.parent.relative_to(RUNS)), "mode": m["mode"],
-                            "drift base [m]": m["baseline"]["closed_loop"]["endpoint_drift_m"],
-                            "drift opt [m]": m["optimized"]["closed_loop"]["endpoint_drift_m"],
-                            "loop res base [m]": g(m["baseline"], "loop_closure_residual", "summary", "mean"),
-                            "loop res opt [m]": g(m["optimized"], "loop_closure_residual", "summary", "mean"),
-                            "map RMSE base [m]": g(m["baseline"], "marker_map", "position", "rmse"),
-                            "map RMSE opt [m]": g(m["optimized"], "marker_map", "position", "rmse"),
-                            "VO %": 100 * m["frontend"]["frac_vo"], "detection rate": m["detection"]["rate"]})
-        st.dataframe(pd.DataFrame(allrows), hide_index=True, width="stretch")
+        from vislam.experiments import collect_runs, summarize
+        allruns = collect_runs(RUNS, cfg.get("evaluation", {}).get("failure_rule", {}))
+        if len(allruns):
+            if not st.checkbox("Include marker-ablation runs", False):
+                allruns = allruns[~allruns["run"].str.contains("ablation_")]
+            cols = ["run", "experiment", "mode", "baseline_drift_m", "optimized_drift_m", "baseline_checkpoint_rmse_m",
+                    "optimized_checkpoint_rmse_m", "optimized_map_rmse_m", "optimized_loop_res_m", "longest_gap_s",
+                    "reloc_latency_s", "vo_frac", "det_rate", "failed", "fail_reason"]
+            st.dataframe(allruns[[c for c in cols if c in allruns]], hide_index=True, width="stretch")
+            st.caption("Per experiment type: mean ± std over repeated recordings (failed runs excluded) and the "
+                       "failure rate. Set the pass/fail thresholds in config.json → evaluation → failure_rule.")
+            summ = summarize(allruns)
+            scols = ["experiment", "mode", "n_runs", "failure_rate"] + [c for c in summ.columns if any(
+                c.startswith(p) for p in ("baseline_checkpoint_rmse_m_", "optimized_checkpoint_rmse_m_",
+                                          "baseline_drift_m_", "optimized_drift_m_", "longest_gap_s_"))
+                and (c.endswith("_mean") or c.endswith("_std"))]
+            st.dataframe(summ[[c for c in scols if c in summ]], hide_index=True, width="stretch")

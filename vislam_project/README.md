@@ -1,10 +1,10 @@
-# Marker-anchored visual–inertial SLAM (phone + laptop)
+# Marker-anchored visual–inertial SLAM (phone + laptop), with 3D map view
 
 IE415 course project. An Android phone records video and IMU on a shared clock. A laptop base station then calibrates the sensors, estimates the trajectory and the ArUco marker map, and reports accuracy against a baseline that does not use the markers.
 
 Architecture: phone–laptop hybrid with offline processing (handout §4.3 and §4.5).
 
-**Status.** Every stage has been validated end to end on synthetic data with exact ground truth (results below). It has **not yet been run on real phone recordings**. Expect real-world errors to be larger, because real footage has motion blur, rolling shutter and plain walls.
+**Status.** Every stage has been validated end to end on synthetic data with exact ground truth (results below). One real closed loop has been processed (105 s, 9 markers): the marker-constrained trajectory matched the walked path, but visual tracking held for only 18 % of frames and the inertial fallback covered 81 %, so the marker-free baseline is weak on real footage. Real-world accuracy against a tape survey has not been measured yet.
 
 ---
 
@@ -130,12 +130,25 @@ On synthetic data a healthy result reads about 0.999 correlation and 0.07 rad/s 
 | Experiment | How to record | Process with | Report |
 |---|---|---|---|
 | 1. Simple path | L or rectangle, checkpoints at the corners | `slam` and `anchor` | checkpoint XY error, marker map error |
-| 2. Marker-loss path | Walk past the marker-free wall for ≥ 5 s (measure the duration from the UI timeline) | `slam` | error growth during the gap (Results → diagnostics), baseline vs markers |
+| 2. Marker-loss path | Walk past the marker-free wall for ≥ 5 s | `slam` | `marker_gaps` in metrics.json: duration of every marker-free stretch and how far the marker-free estimate drifted over it (Results tab, `export` → gaps.png) |
 | 3. Closed loop | Start and end on the same tape mark, re-observe the first markers | `slam` | start-to-end drift, drift per metre, loop-closure residual, marker re-observation spread |
-| 4. Repeat run | New recording in the same room, starting elsewhere | `reloc` with `runs/<loop run>/slam/map.json` (or the anchor map) | time to first fix, checkpoint error, marker map consistency |
-| 5. Difficult condition | Pick one: dim light, fast motion, oblique views, occlusion, or remove half the markers | `slam` | same metrics plus the visual-tracking % and detection rate |
+| 4. Repeat run | New recording in the same room, starting elsewhere | `reloc` with `runs/<loop run>/slam/map.json` (or the anchor map) | time to first fix and latency after a mapped marker is in view, checkpoint error, markers vs loaded map |
+| 5. Difficult condition | Pick one: dim light, fast motion, oblique views, occlusion, or remove half the markers | `slam` | same metrics plus the visual-tracking %, detection rate against the survey, and failure rate over the trials |
 
-The **baseline** (VO + gyro, with no marker constraints after the bootstrap) is computed automatically in every run and shown next to the marker-constrained result. Repeat each experiment 2–3 times for repeatability; `python run.py compare --csv results.csv` tabulates all runs.
+The **baseline** (VO + gyro, with no marker constraints after the bootstrap) is computed automatically in every run and shown next to the marker-constrained result. Repeat each experiment 2–3 times for repeatability.
+
+### Evaluation tools
+
+| Command | What it does |
+|---|---|
+| `python run.py batch templates/batch_plan.csv --marker-size-mm <measured>` | Processes every row of a plan (dataset, mode, map, tag, marker ids, experiment) in order. A failing row is recorded in `failed.json` and the batch goes on. Copy the template and edit the dataset names. |
+| `python run.py compare --csv results.csv` | One row per run, plus `results_summary.csv`: mean, std, min and max per experiment type and mode, and the **failure rate**. Failed runs count towards the rate and are left out of the means. |
+| `python run.py ablation data/loop1 --counts 9,6,4,2 --draws 3` | **Marker-density ablation**: re-processes one recording with random subsets of the markers (the start marker is always kept, so the run can begin). Uses `anchor` mode when `room/markers_surveyed.json` exists, so checkpoint error needs no alignment. Writes `runs/<dataset>/ablation_<mode>.csv` and a plot. |
+| `python run.py export runs/loop1/slam` | Figures and tables for the report in `<run>/report/`: `top_down.png`, `gaps.png`, `checkpoints.png`, `metrics_table.csv`. Needs matplotlib. Also a button in the Results tab. |
+| `python run.py delete-run runs/loop1/slam` | Deletes one processed run folder after you type `delete` (`--yes` skips the question). Also in the Results tab, under "Delete this run". Only folders under `runs/` that hold a run can be deleted; the recording in `data/` is kept, so the run can be processed again. |
+| `python run.py delete-dataset loop1` | Deletes one imported recording `data/loop1` after you type its name again. Lists the dataset's processed runs and asks whether to delete them too (default: keep them); `--with-runs` / `--keep-runs` answer that up front, `--yes` skips the questions and keeps the runs. Also in the Record tab, under "Delete a dataset". Only a folder directly inside `data/` whose name matches exactly can be deleted; paths, `..`, links and near-miss spellings are refused. |
+
+**Failure rule** (`config.json → evaluation → failure_rule`): a run fails if processing fails (for example the bootstrap never succeeds), if checkpoint RMSE exceeds `max_checkpoint_rmse_m` (0.30 m), or, for runs labelled as a closed loop, if the start-to-end drift exceeds `max_loop_drift_m` (0.30 m). `min_vo_fraction` is off by default. Fix the thresholds before recording the difficult runs and state them in the report: a rule chosen after seeing the results is not a failure rate.
 
 To stress-test the pipeline before field work:
 `python tools/degrade.py data/sim_loop data/sim_dark --gain 0.35 --noise 6`
@@ -185,6 +198,16 @@ To stress-test the pipeline before field work:
 - `config.json → sync` controls this (`per_recording_td`, `min_corr`, `rerun_if_diff_ms`).
 - The offset is measured from rotation while visual tracking runs, which starts only after the bootstrap side-step. Turns during the walk provide the signal; rotations before the side-step do not help (an earlier version of this README asked for wrist twists there; they only delayed the start).
 
+## 8b. 3D map
+
+Estimation has always been 3D: every camera pose and marker pose has x, y, z and orientation. This version adds the matching output and view.
+
+- **3D view** (Results → View: 3D): trajectories, every marker drawn as a square of its real size with its facing direction, and the map points. Drag to rotate.
+- **Map points**: the features visual odometry triangulated. Each point is moved with the back-end correction of the frame that created it, `X_opt = T_opt,i · T0,i⁻¹ · X`, so the cloud follows the marker-constrained trajectory.
+- **`points.ply`** in every run folder (and a download button), coloured by height. Opens in CloudCompare, MeshLab or Blender.
+- The cloud is **sparse**: corners and edges that were tracked, not surfaces. Plain walls produce few points, and its density depends on how much of the run had visual tracking.
+- Synthetic check (anchor mode, room frame): 5,783 points, median 3.5 cm and 90th percentile 7.3 cm from the true room surfaces; extent matches the 6 × 5 × 2.8 m room.
+
 ## 9. Requirement checklist (handout §6)
 
 | # | Requirement | Where |
@@ -200,7 +223,7 @@ To stress-test the pipeline before field work:
 | 9 | Trajectory shown relative to the map | Results tab, top-down plot |
 | 10 | Repeated observations used | corner factors for loop closure, consistency metrics, `reloc` mode |
 | 11 | Baseline comparison | `trajectory_baseline.csv` vs `trajectory_optimized.csv` in every run |
-| 12 | Quantitative evaluation | `metrics.json`: drift, drift per metre, loop residual, marker position and normal error, checkpoint error, detection rate, relocalisation time, runtime, sync check |
+| 12 | Quantitative evaluation | `metrics.json`: drift, drift per metre, loop residual, marker position and normal error, checkpoint error, marker-free stretches and drift over them, detection rate (against the estimated map and against the survey), relocalisation time and latency, markers vs loaded map, runtime, sync check, failure flag; `compare` adds mean/std and failure rate per experiment |
 
 **User-facing build (§7)**
 - Start/stop recording: Record tab, via Wi-Fi remote control.
@@ -259,6 +282,9 @@ The synthetic room is easy: sharp texture, no blur, no rolling shutter, a global
 - After a tracking loss the scale is guessed from walking speed. Without a marker afterwards, that segment's scale stays wrong.
 - Constant-velocity propagation through a long gap drifts quickly. Accelerometer propagation with an un-estimated bias drifts quadratically.
 - Rolling shutter and the camera–IMU lever arm (about 1 cm) are not modelled.
+- The loop-closure residual after optimisation is small almost by construction: the optimiser makes repeated sightings of a marker agree. Report it next to the baseline value and lead with checkpoint error, which is checked against the tape.
+- Detection rate "vs estimated map" counts expected sightings from the estimated poses and map, so a wrong map changes it. With a tape survey, "vs survey" is the independent figure.
+- The marker-free drift (`marker_gaps`) is measured against the marker-corrected trajectory, not against ground truth. It shows how much the marker sighting at the end of the gap corrected; with floor checkpoints after the gap, checkpoint error gives the absolute figure.
 - The default `R_CI` (used if you skip camera–IMU calibration) assumes a back camera with 90° sensor orientation and raw, unrotated frames. Calibrate instead of trusting it.
 - The timestamp file and the video can disagree by a few frames (the encoder starts late or skips frames). The importer matches them using the video's own frame times; dropped frames leave gaps that make the match exact. With no drops at all the match is ambiguous: the importer then pairs from the first frame and warns, and the per-run sync check catches any resulting shift (a multiple of 33 ms).
 
@@ -283,8 +309,8 @@ The synthetic room is easy: sharp texture, no blur, no rolling shutter, a global
 app.py              Streamlit base station (Record / Sensors / Calibrate / Process / Results)
 run.py              CLI with the same functions
 config.json         all thresholds and noise parameters
-vislam/             dataset, imu, markers, calibration, frontend, backend, pipeline, metrics, phone_remote, geometry
+vislam/             dataset, imu, markers, calibration, frontend, backend, pipeline, metrics, experiments, phone_remote, geometry
 tools/              make_targets.py, simulate.py, degrade.py
-templates/          markers_surveyed.json, checkpoints.csv
+templates/          markers_surveyed.json, checkpoints.csv, batch_plan.csv
 data/  calib/  room/  runs/   created at run time
 ```

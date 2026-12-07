@@ -37,6 +37,14 @@ def save_map(path, markers, dictionary, size, frame, extra=None):
     Path(path).write_text(json.dumps(d, indent=2))
 
 
+def write_failure(out, ds, mode, error, marker_subset=None):
+    """Record a run that could not be processed, so compare / failure rate can count it."""
+    (Path(out) / "failed.json").write_text(json.dumps({
+        "failed": True, "error": error, "mode": mode, "dataset": ds.root.name,
+        "experiment": ds.meta.get("experiment", ""), "marker_subset": marker_subset,
+        "time": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=2))
+
+
 def find_file(name, ds_root):
     for p in (Path(ds_root) / name, ROOT / "calib" / name, ROOT / "room" / name):
         if p.exists():
@@ -58,6 +66,47 @@ def load_traj(path):
     R = Rot.from_quat(df[["qx", "qy", "qz", "qw"]].values).as_matrix()
     T = np.array([make_T(r, p) for r, p in zip(R, df[["x", "y", "z"]].values)])
     return df, T
+
+
+def corrected_cloud(cloud, node_of, T0, poses, max_points=40000, seed=0):
+    """Move each triangulated point with the back-end correction of the frame that created it:
+    X_opt = T_opt,i T0,i^-1 X. Returns (N,3) points in the optimised world frame, downsampled."""
+    pts = []
+    for k, X in cloud:
+        i = node_of.get(k)
+        if i is None:
+            continue
+        C = poses[i] @ np.linalg.inv(T0[i])
+        pts.append(X @ C[:3, :3].T + C[:3, 3])
+    if not pts:
+        return np.zeros((0, 3))
+    P = np.vstack(pts)
+    P = P[np.all(np.isfinite(P), axis=1)]
+    if len(P) > max_points:
+        P = P[np.random.default_rng(seed).choice(len(P), max_points, replace=False)]
+    return P
+
+
+def write_ply(path, P):
+    """ASCII PLY point cloud coloured by height (opens in CloudCompare, MeshLab, Blender)."""
+    z = P[:, 2] if len(P) else np.zeros(0)
+    lo, hi = (np.percentile(z, 2), np.percentile(z, 98)) if len(z) else (0, 1)
+    u = np.clip((z - lo) / max(hi - lo, 1e-6), 0, 1)
+    rgb = (np.stack([255 * u, 255 * (1 - np.abs(2 * u - 1)), 255 * (1 - u)], 1)).astype(int)
+    with open(path, "w") as fh:
+        fh.write(f"ply\nformat ascii 1.0\nelement vertex {len(P)}\nproperty float x\nproperty float y\n"
+                 "property float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n")
+        for (x, y, zz), (r, g_, b) in zip(P, rgb):
+            fh.write(f"{x:.4f} {y:.4f} {zz:.4f} {r} {g_} {b}\n")
+
+
+def read_ply(path):
+    with open(path) as fh:
+        for line in fh:
+            if line.strip() == "end_header":
+                break
+        data = np.loadtxt(fh, ndmin=2)
+    return data[:, :3] if data.size else np.zeros((0, 3))
 
 
 SCAN_DICTS = ["DICT_4X4_1000", "DICT_5X5_1000", "DICT_6X6_1000", "DICT_7X7_1000", "DICT_ARUCO_ORIGINAL",
@@ -147,10 +196,14 @@ def estimate_recording_td(records, imu, sc):
 
 
 # ----------------------------------------------------------------------------- main entry
-def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=None, log=print, tag=None):
+def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=None, log=print, tag=None,
+        marker_subset=None, experiment=None):
     """mode: 'slam'   - markers are unknown landmarks, estimated jointly with the trajectory
              'anchor' - surveyed marker map (room frame) used as priors
-             'reloc'  - map produced by an earlier run is loaded; the platform relocalises in it"""
+             'reloc'  - map produced by an earlier run is loaded; the platform relocalises in it
+    marker_subset: optional list of marker ids to use; every other id is ignored as if it were not in the
+             room (marker-density ablation). Evaluation against the survey still uses all surveyed markers.
+    experiment: optional experiment label for this run (default: the one given on import, in meta.json)."""
     t_start = time.perf_counter()
     ds = load_dataset(dataset_dir)
     out = Path(out_root or ROOT / "runs") / ds.root.name / safe_name(tag or mode)
@@ -213,11 +266,18 @@ def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=No
         if map_file is None:
             raise FileNotFoundError(f"mode '{mode}' needs a marker map file")
         known_map, map_meta = load_map(map_file)
+    if marker_subset is not None:
+        marker_subset = sorted(int(m) for m in marker_subset)
+        known_map = {m: T for m, T in known_map.items() if m in marker_subset}
+        if mode != "slam" and not known_map:
+            raise ValueError(f"none of the markers {marker_subset} is in the loaded map")
     size = float(map_meta.get("marker_size", mk["marker_size_m"]))
     dictionary = map_meta.get("dictionary", mk["dictionary"])
     valid = mk.get("valid_ids") or None
     if valid and known_map:
         valid = sorted(set(valid) | set(known_map))
+    if marker_subset is not None:
+        valid = list(marker_subset)
     det = MarkerDetector(dictionary, size, K, dist, mk["min_side_px"], mk["max_reproj_px"], mk["max_range_m"],
                          valid_ids=valid, error_correction_rate=mk.get("error_correction_rate", 0.6))
 
@@ -265,6 +325,7 @@ def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=No
         msg, extra = bootstrap_failure_reason(ds, {**cfg, "frontend": fe_cfg, "markers": mk}, bdiag,
                                               set(known_map) if known_map else None, s)
         (out / "bootstrap_diagnostics.json").write_text(json.dumps({"reason": msg, **bdiag, **extra}, indent=2, default=str))
+        write_failure(out, ds, mode, f"bootstrap failed: {msg}", marker_subset)
         raise RuntimeError(f"Bootstrap never succeeded: {msg} (details: {out / 'bootstrap_diagnostics.json'})")
     node_of = {r.k: i for i, r in enumerate(recs)}
     T0 = np.array([r.T_WC for r in recs])
@@ -347,6 +408,8 @@ def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=No
     extra = {"frame_idx": [r.frame_idx for r in recs], "status": status}
     _traj_df(times, T0, extra).to_csv(out / "trajectory_baseline.csv", index=False)
     _traj_df(times, poses, extra).to_csv(out / "trajectory_optimized.csv", index=False)
+    cloud = corrected_cloud(res.cloud, node_of, T0, poses)
+    write_ply(out / "points.ply", cloud)
     if mode == "anchor" or (mode == "reloc" and str(map_meta.get("frame", "")).startswith("room")):
         frame_name = "room"
     elif mode == "reloc":
@@ -360,7 +423,8 @@ def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=No
     pd.DataFrame([vars(r) | {"T_WC": None} for r in res.records]).drop(columns=["T_WC"]).to_csv(out / "frontend.csv", index=False)
 
     # ---------------- metrics
-    met = {"mode": mode, "dataset": ds.root.name, "warnings": warnings, "frontend": res.stats,
+    met = {"mode": mode, "dataset": ds.root.name, "experiment": experiment or ds.meta.get("experiment", ""),
+           "marker_subset": marker_subset, "warnings": warnings, "frontend": res.stats,
            "backend": {"round1": info1, "round2": info2, "rejected_obs": n_rej, "time_s": t_be,
                        "corner_reproj_px": M._stats(err_final)},
            "timing": {}}
@@ -376,8 +440,13 @@ def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=No
     met["bootstrap"] = res.stats.get("bootstrap")
     if mode in ("anchor", "reloc") and recs:
         first = next((r for r in recs), None)
-        met["relocalization"] = {"time_to_first_fix_s": float(first.t - ds.frame_t[0]) if first else None,
+        rl = M.relocalization([r.t for r in res.records], res.frame_obs, set(known_map),
+                              first.t if first else None, ds.frame_t[0])
+        met["relocalization"] = {"time_to_first_fix_s": rl["first_fix_s"], **rl,
                                  "marker_id": res.stats.get("bootstrap", {}) and res.stats["bootstrap"].get("marker_id")}
+        # where this run puts the markers vs the loaded map (same frame, no alignment)
+        met["baseline"]["map_vs_prior"] = M.map_vs_prior(base_map, known_map)
+        met["optimized"]["map_vs_prior"] = M.map_vs_prior(markers, known_map)
 
     # metrics need an alignment to the room frame unless the run is already expressed in it
     in_room_frame = mode == "anchor" or (mode == "reloc" and str(map_meta.get("frame", "")).startswith("room"))
@@ -393,6 +462,18 @@ def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=No
             pct = 100 * (1 / sc_ - 1)
             warnings.append(f"the estimated marker map is {abs(pct):.1f} % {'larger' if pct > 0 else 'smaller'} than "
                             f"the tape survey: check the marker size ({1e3 * size:.0f} mm used) and the survey")
+    # marker detection rate against the tape survey: 'expected' sightings come from the surveyed marker poses
+    # (moved into this run's frame), so an error in the estimated map cannot raise or lower the rate
+    if surveyed:
+        T_al = np.eye(4)
+        if not in_room_frame:
+            al = met["optimized"].get("marker_map", {}).get("alignment")
+            T_al = make_T(np.array(al["R"]), np.array(al["t"])) if al else None
+        if T_al is not None:
+            surv_run = {m: inv_T(T_al) @ T for m, T in surveyed.items()
+                        if marker_subset is None or m in marker_subset}
+            met["detection_vs_survey"] = M.detection_rate(poses, surv_run, K, img_size, det_by_node, mk["max_range_m"])
+    err_gt = None
     gt_path = ds.root / "groundtruth.csv"
     if gt_path.exists():
         gt = pd.read_csv(gt_path)
@@ -407,6 +488,7 @@ def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=No
             met[name]["orientation"] = M.orientation_error(P[:, :3, :3], Rg, Ra)
             e = np.linalg.norm((P[:, :3, 3] @ Ra.T + (np.array(a["alignment"]["t"]) if a.get("alignment") else 0)) - Pg, axis=1)
             pd.DataFrame({"t": times, f"err_{name}": e}).to_csv(out / f"error_{name}.csv", index=False)
+            err_gt = {**(err_gt or {}), name: e}
     cp_path = ds.root / "checkpoints.csv" if (ds.root / "checkpoints.csv").exists() else None   # per recording
     if cp_path is not None:
         cps = pd.read_csv(cp_path)
@@ -422,6 +504,11 @@ def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=No
                     warnings.append(f"checkpoints: {met[name]['checkpoints']['n_static']} still periods detected but "
                                     f"{met[name]['checkpoints']['n_checkpoints']} checkpoints listed; they are matched "
                                     "in order, so an extra or missing pause shifts every match")
+
+    # marker-free stretches (handout 8.2): duration and how far the marker-free estimate drifted over each
+    ev = cfg.get("evaluation", {})
+    met["marker_gaps"] = M.marker_gaps(times, set(det_by_node), T0, poses, status,
+                                       min_gap_s=float(ev.get("min_marker_gap_s", 1.0)), err_gt=err_gt)
 
     # camera-IMU sync check on this dataset: VO orientations vs gyro
     vo = [i for i, st in enumerate(status) if st == "vo"]
@@ -444,10 +531,15 @@ def run(dataset_dir, cfg, mode="slam", map_file=None, out_root=None, progress=No
     if met["optimized"]["closed_loop"]["source"] != "static periods":
         warnings.append("start-to-end distance uses the first and last pose: no still period found at both ends")
     met["marker_size_m"] = size
+    met["map_points"] = int(len(cloud))
     met["sync"] = sync_info
     met["calibration_used"] = {"camera": str(cam_path), "camera_imu": str(ci_path) if ci_path else None,
                                "td_s": td, "gyro_bias": imu.bg.tolist(), "static_intervals": static}
+    failed, reasons = M.is_failure(met, ev.get("failure_rule", {}))
+    met["failure"] = {"failed": failed, "reasons": reasons, "rule": ev.get("failure_rule", {})}
     (out / "metrics.json").write_text(json.dumps(met, indent=2, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)))
+    if (out / "failed.json").exists():      # an earlier attempt of this run failed; this one succeeded
+        (out / "failed.json").unlink()
     if progress:
         progress(1.0, "done")
     log(f"saved results to {out}")

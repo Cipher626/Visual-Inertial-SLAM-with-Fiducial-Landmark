@@ -1,0 +1,7 @@
+dataset,mode,map,tag,marker_ids,experiment
+data/loop1,slam,,,,closed loop
+data/loop2,slam,,,,closed loop
+data/loop3,slam,,,,closed loop
+data/repeat1,reloc,runs/loop1/slam/map.json,,,repeat run
+data/dim1,slam,,,,difficult condition
+data/dim2,slam,,,,difficult condition

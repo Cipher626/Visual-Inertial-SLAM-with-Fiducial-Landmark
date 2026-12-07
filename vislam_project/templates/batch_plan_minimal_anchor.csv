@@ -1,0 +1,7 @@
+dataset,mode,map,tag,marker_ids,experiment
+data/loop1,anchor,room/markers_surveyed.json,,,closed loop
+data/loop2,anchor,room/markers_surveyed.json,,,closed loop
+data/loop3,anchor,room/markers_surveyed.json,,,closed loop
+data/repeat1,anchor,room/markers_surveyed.json,,,repeat run
+data/dim1,anchor,room/markers_surveyed.json,,,difficult condition
+data/dim2,anchor,room/markers_surveyed.json,,,difficult condition

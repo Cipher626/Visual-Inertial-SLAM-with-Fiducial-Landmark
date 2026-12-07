@@ -7,3 +7,4 @@ pandas==3.0.2
 plotly==7.1.0
 streamlit==1.66.0
 pillow==12.1.1
+matplotlib>=3.8   # only for `run.py export` / ablation plots

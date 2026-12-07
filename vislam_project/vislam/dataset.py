@@ -331,3 +331,69 @@ def list_datasets(data_root):
     if not data_root.exists():
         return []
     return sorted(p.name for p in data_root.iterdir() if (p / "frames.csv").exists())
+
+
+# ---------------------------------------------------------------- deleting an imported dataset
+
+def dataset_folders(data_root):
+    """Every folder directly inside data/ (also raw imports without frames.csv), for the delete picker."""
+    data_root = Path(data_root).resolve()
+    if not data_root.exists():
+        return []
+    return sorted(p.name for p in data_root.iterdir()
+                  if p.is_dir() and not p.is_symlink() and p.resolve().parent == data_root)   # skips junctions too
+
+
+def resolve_dataset_dir(name, data_root):
+    """Turn a dataset name (or data/<name>) into its folder, refusing anything that is not exactly one existing
+    folder directly inside data_root: no '..', no other path, no near-miss spelling, no link pointing elsewhere."""
+    data_root = Path(data_root).resolve()
+    raw = str(name).strip().replace("\\", "/").rstrip("/")
+    if raw.startswith("data/"):                       # accept the path form 'data/loop1' as typed from the project root
+        raw = raw[len("data/"):]
+    if not raw or raw in (".", "..") or "/" in raw or ":" in raw:
+        raise ValueError(f"'{name}' is not a dataset name; give just the folder name inside data/, e.g. loop1")
+    existing = dataset_folders(data_root)
+    if raw not in existing:                           # exact, case-sensitive match (Windows paths are not)
+        close = [n for n in existing if n.lower() == raw.lower()]
+        hint = f" Did you mean '{close[0]}'?" if close else f" Datasets: {', '.join(existing) or 'none'}"
+        raise ValueError(f"no dataset folder named '{raw}' in {data_root}.{hint}")
+    d = data_root / raw
+    if d.is_symlink() or d.resolve().parent != data_root:
+        raise ValueError(f"{d} is a link to somewhere else; not deleted")
+    return d
+
+
+def dataset_runs(name, runs_root):
+    """Processed run folders that came from dataset `name`: everything under runs/<name>/ plus any run elsewhere
+    whose metrics.json says it used this dataset. Deepest first, so nested runs can be removed one by one."""
+    runs_root = Path(runs_root).resolve()
+    if not runs_root.exists():
+        return []
+    found = set()
+    own = runs_root / name
+    if own.is_dir():
+        for marker in ("metrics.json", "failed.json", "bootstrap_diagnostics.json"):
+            found.update(p.parent.resolve() for p in own.rglob(marker))
+    for m in runs_root.rglob("metrics.json"):
+        try:
+            if json.loads(m.read_text()).get("dataset") == name:
+                found.add(m.parent.resolve())
+        except (OSError, ValueError, AttributeError):
+            pass
+    return sorted(found, key=lambda p: (-len(p.parts), str(p)))
+
+
+def delete_dataset(name, data_root, runs_root, with_runs=False):
+    """Delete data/<name>. Its processed runs are kept unless with_runs=True (they stay viewable in Results and in
+    compare, but cannot be re-processed). Runs are removed first, so a failure there leaves the recording intact.
+    Returns (deleted dataset folder, list of deleted run folders)."""
+    from vislam.experiments import delete_run
+    d = resolve_dataset_dir(name, data_root)
+    removed = []
+    if with_runs:
+        for rd in dataset_runs(d.name, runs_root):
+            if rd.exists():
+                removed.append(delete_run(rd, runs_root))
+    shutil.rmtree(d)
+    return d, removed

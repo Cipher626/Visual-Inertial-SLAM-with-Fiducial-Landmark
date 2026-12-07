@@ -5,3 +5,6 @@ runs/
 incoming/
 targets/
 .venv/
+calib/_probe_*.jpg
+calib/*.html
+20261022_001531/

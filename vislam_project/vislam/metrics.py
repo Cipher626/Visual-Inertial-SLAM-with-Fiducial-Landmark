@@ -155,3 +155,88 @@ def checkpoint_errors(t, P, intervals, checkpoints, T_align=None):
     return {"n_static": len(ps), "n_checkpoints": int(len(checkpoints)), "count_mismatch": len(ps) != len(checkpoints),
             "per_checkpoint_xy_m": errs,
             "summary": _stats(list(errs.values()))}
+
+
+# ---------------------------------------------------------------- added for the experiment evaluation (handout §8, §9)
+
+def marker_gaps(times, nodes_with_marker, T_base, T_opt, status=None, min_gap_s=1.0, err_gt=None):
+    """Marker-free stretches (handout §8.2: 'no marker visible for a measurable duration').
+
+    A gap is a stretch between two consecutive frames with an accepted marker observation that lasts at least
+    min_gap_s. For each gap it reports the duration and how far the marker-free estimate (front-end: VO, gyro,
+    inertial fallback) drifted relative to the marker-corrected estimate over the gap:
+        both trajectories are put at the same pose at the gap start, and the drift is the distance between the
+        two end positions. This is the correction the marker sighting at the gap end applied.
+    err_gt: optional {"baseline": e(k), "optimized": e(k)} position errors vs ground truth (simulator); the
+    error growth over each gap is then given for both estimates."""
+    times = np.asarray(times, float)
+    seen = np.array(sorted(nodes_with_marker), int)
+    out = []
+    if len(seen) >= 2:
+        for a, b in zip(seen[:-1], seen[1:]):
+            dur = times[b] - times[a]
+            if dur < min_gap_s:
+                continue
+            Tb_rel = inv_T(T_base[a]) @ T_base[b]         # front-end motion over the gap, in its own start frame
+            To_rel = inv_T(T_opt[a]) @ T_opt[b]
+            drift = float(np.linalg.norm(Tb_rel[:3, 3] - To_rel[:3, 3]))
+            ang = float(np.degrees(Rot.from_matrix(Tb_rel[:3, :3].T @ To_rel[:3, :3]).magnitude()))
+            dist = float(np.linalg.norm(To_rel[:3, 3]))
+            g = {"t_start_s": float(times[a]), "t_end_s": float(times[b]), "duration_s": float(dur),
+                 "distance_m": dist, "frontend_drift_m": drift, "frontend_rot_drift_deg": ang,
+                 "frontend_drift_per_s": drift / dur if dur > 0 else np.nan,
+                 "frontend_drift_per_m": drift / dist if dist > 0.05 else np.nan}
+            if status is not None:
+                st = [status[i] for i in range(a + 1, b + 1)]
+                g["vo_fraction"] = float(np.mean([s == "vo" for s in st])) if st else np.nan
+            for name, e in (err_gt or {}).items():
+                g[f"err_growth_{name}_m"] = float(e[b] - e[a])
+            out.append(g)
+    durs = [g["duration_s"] for g in out]
+    return {"min_gap_s": min_gap_s, "n_gaps": len(out), "gaps": out,
+            "longest_s": float(max(durs)) if durs else 0.0, "total_s": float(sum(durs)),
+            "drift_longest_gap_m": out[int(np.argmax(durs))]["frontend_drift_m"] if durs else None}
+
+
+def relocalization(times_all, frame_obs, known_ids, recs_first_t, frame_t0):
+    """Time to relocalise (handout §9). frame_obs[k] = detections of processed frame k at times_all[k].
+    first_known_marker_s: first frame in which a marker of the loaded map is detected.
+    first_fix_s: first frame with a pose in the map frame.
+    fix_latency_s: the difference, i.e. how long the system needs once a mapped marker is in view."""
+    first_vis = None
+    for t, obs in zip(times_all, frame_obs):
+        if any(o.marker_id in known_ids for o in obs):
+            first_vis = float(t)
+            break
+    fix = float(recs_first_t) if recs_first_t is not None else None
+    return {"first_known_marker_s": None if first_vis is None else first_vis - frame_t0,
+            "first_fix_s": None if fix is None else fix - frame_t0,
+            "fix_latency_s": None if (fix is None or first_vis is None) else fix - first_vis}
+
+
+def map_vs_prior(est, prior):
+    """Marker positions of this run vs the loaded map, in the map frame, no alignment. For the baseline
+    (first-sighting) map this is the relocalisation error carried through the front-end; for the optimised map
+    it shows how far the data pulled the markers against their priors."""
+    return marker_map_errors(est, prior, align=False)
+
+
+def is_failure(met, rule):
+    """Pass/fail rule for the failure rate (handout §9). A run fails if processing failed, or if a metric that
+    the rule names is present and above its threshold. Returns (failed, reasons)."""
+    if met.get("failed"):
+        return True, [met.get("error", "processing failed")]
+    reasons = []
+    o = met.get("optimized", {})
+    cp = (o.get("checkpoints") or {}).get("summary", {}).get("rmse")
+    if cp is not None and rule.get("max_checkpoint_rmse_m") is not None and cp > rule["max_checkpoint_rmse_m"]:
+        reasons.append(f"checkpoint RMSE {cp:.2f} m > {rule['max_checkpoint_rmse_m']} m")
+    exp = str(met.get("experiment", "")).lower()
+    if "loop" in exp and rule.get("max_loop_drift_m") is not None:
+        d = (o.get("closed_loop") or {}).get("endpoint_drift_m")
+        if d is not None and d > rule["max_loop_drift_m"]:
+            reasons.append(f"start-to-end drift {d:.2f} m > {rule['max_loop_drift_m']} m")
+    vo = (met.get("frontend") or {}).get("frac_vo")
+    if vo is not None and rule.get("min_vo_fraction") is not None and vo < rule["min_vo_fraction"]:
+        reasons.append(f"visual tracking {100 * vo:.0f} % < {100 * rule['min_vo_fraction']:.0f} %")
+    return bool(reasons), reasons
